@@ -161,6 +161,7 @@ jobs:
         run: |
           REDIS_URL="${{ secrets.REDIS_URL }}"
           REDIS_TOKEN="${{ secrets.REDIS_TOKEN }}"
+          source scripts/tunnel-lib.sh
 
           redis_set() {
             local key="$1"
@@ -171,33 +172,16 @@ jobs:
               -d "[\"SET\",\"${key}\",\"${value}\"]" > /dev/null 2>&1
           }
 
-          start_bore() {
-            local port="$1"
-            local log="/tmp/bore-${port}.log"
-            rm -f "$log"
-            bore local $port --to bore.pub > "$log" 2>&1 &
-            local pid=$!
-            sleep 5
-            local url=$(grep -oE 'bore\.pub:[0-9]+' "$log" | head -1)
-            if [ -z "$url" ]; then
-              echo "❌ bore.pub URL not found for port $port!"
-              cat "$log"
-              return 1
-            fi
-            echo "::add-mask::http://$url" >&2
-            echo "$pid:http://$url"
-          }
-
-          # ─── Start 3 bore tunnels ────────────────────────────────
-          MCP_BORE=$(start_bore $MCP_PORT) || exit 1
+          # ─── Start 3 tunnels (bore.pub → Pinggy fallback) ───────
+          MCP_BORE=$(start_tunnel_retry pw $MCP_PORT) || exit 1
           MCP_BORE_PID=${MCP_BORE%%:*}
           MCP_TUNNEL=${MCP_BORE#*:}
 
-          TERMINAL_BORE=$(start_bore $TERMINAL_PORT) || exit 1
+          TERMINAL_BORE=$(start_tunnel_retry tm $TERMINAL_PORT) || exit 1
           TERMINAL_BORE_PID=${TERMINAL_BORE%%:*}
           TERMINAL_TUNNEL=${TERMINAL_BORE#*:}
 
-          WEBDAV_BORE=$(start_bore $WEBDAV_PORT) || exit 1
+          WEBDAV_BORE=$(start_tunnel_retry wd $WEBDAV_PORT) || exit 1
           WEBDAV_BORE_PID=${WEBDAV_BORE%%:*}
           WEBDAV_TUNNEL=${WEBDAV_BORE#*:}
 
@@ -488,6 +472,7 @@ jobs:
         run: |
           REDIS_URL="${{ secrets.REDIS_URL }}"
           REDIS_TOKEN="${{ secrets.REDIS_TOKEN }}"
+          source scripts/tunnel-lib.sh
 
           redis_set() {
             local key="$1"
@@ -496,23 +481,6 @@ jobs:
               -H "Authorization: Bearer ${REDIS_TOKEN}" \
               -H "Content-Type: application/json" \
               -d "[\"SET\",\"${key}\",\"${value}\"]" > /dev/null 2>&1
-          }
-
-          start_bore() {
-            local port="$1"
-            local log="/tmp/bore-${port}.log"
-            rm -f "$log"
-            bore local $port --to bore.pub > "$log" 2>&1 &
-            local pid=$!
-            sleep 5
-            local url=$(grep -oE 'bore\.pub:[0-9]+' "$log" | head -1)
-            if [ -z "$url" ]; then
-              echo "❌ bore.pub URL not found for port $port!"
-              cat "$log"
-              return 1
-            fi
-            echo "::add-mask::http://$url" >&2
-            echo "$pid:http://$url"
           }
 
           restart_mcp() {
@@ -600,13 +568,13 @@ jobs:
             return 1
           }
 
-          # ─── Recover existing bore PIDs from previous step ───────
-          MCP_BORE_PID=$(pgrep -f "bore local $MCP_PORT" | head -1)
-          TERMINAL_BORE_PID=$(pgrep -f "bore local $TERMINAL_PORT" | head -1)
-          WEBDAV_BORE_PID=$(pgrep -f "bore local $WEBDAV_PORT" | head -1)
+          # ─── Recover existing tunnel PIDs from previous step ─────
+          MCP_BORE_PID=$(tunnel_pid_get pw)
+          TERMINAL_BORE_PID=$(tunnel_pid_get tm)
+          WEBDAV_BORE_PID=$(tunnel_pid_get wd)
 
-          # ─── Start Android bore tunnel ───────────────────────────
-          ANDROID_BORE=$(start_bore $ANDROID_PORT) || exit 1
+          # ─── Start Android tunnel (bore.pub → Pinggy) ────────────
+          ANDROID_BORE=$(start_tunnel_retry an $ANDROID_PORT) || exit 1
           ANDROID_BORE_PID=${ANDROID_BORE%%:*}
           ANDROID_TUNNEL=${ANDROID_BORE#*:}
 
@@ -711,81 +679,81 @@ jobs:
               echo "⚠️ $(date) — MCP :$MCP_PORT down! Restarting..."
               kill $MCP_BORE_PID 2>/dev/null || true
               restart_mcp
-              NEW_BORE=$(start_bore $MCP_PORT) || continue
+              NEW_BORE=$(start_tunnel pw $MCP_PORT) || continue
               MCP_BORE_PID=${NEW_BORE%%:*}
               MCP_TUNNEL=${NEW_BORE#*:}
               redis_set "pw:TUNNEL_URL" "$MCP_TUNNEL"
-              echo "📡 MCP bore reconnected → $MCP_TUNNEL"
+              echo "📡 MCP tunnel reconnected → $MCP_TUNNEL"
             fi
 
             if ! nc -z localhost $TERMINAL_PORT 2>/dev/null; then
               echo "⚠️ $(date) — Terminal :$TERMINAL_PORT down! Restarting..."
               kill $TERMINAL_BORE_PID 2>/dev/null || true
               restart_terminal
-              NEW_BORE=$(start_bore $TERMINAL_PORT) || continue
+              NEW_BORE=$(start_tunnel tm $TERMINAL_PORT) || continue
               TERMINAL_BORE_PID=${NEW_BORE%%:*}
               TERMINAL_TUNNEL=${NEW_BORE#*:}
               redis_set "tm:TUNNEL_URL" "$TERMINAL_TUNNEL"
-              echo "📡 Terminal bore reconnected → $TERMINAL_TUNNEL"
+              echo "📡 Terminal tunnel reconnected → $TERMINAL_TUNNEL"
             fi
 
             if ! nc -z localhost $WEBDAV_PORT 2>/dev/null; then
               echo "⚠️ $(date) — WebDAV :$WEBDAV_PORT down! Restarting..."
               kill $WEBDAV_BORE_PID 2>/dev/null || true
               restart_webdav
-              NEW_BORE=$(start_bore $WEBDAV_PORT) || continue
+              NEW_BORE=$(start_tunnel wd $WEBDAV_PORT) || continue
               WEBDAV_BORE_PID=${NEW_BORE%%:*}
               WEBDAV_TUNNEL=${NEW_BORE#*:}
               redis_set "wd:TUNNEL_URL" "$WEBDAV_TUNNEL"
-              echo "📡 WebDAV bore reconnected → $WEBDAV_TUNNEL"
+              echo "📡 WebDAV tunnel reconnected → $WEBDAV_TUNNEL"
             fi
 
             if ! nc -z localhost $ANDROID_PORT 2>/dev/null; then
               echo "⚠️ $(date) — Android MCP :$ANDROID_PORT down! Restarting..."
               kill $ANDROID_BORE_PID 2>/dev/null || true
               restart_android
-              NEW_BORE=$(start_bore $ANDROID_PORT) || continue
+              NEW_BORE=$(start_tunnel an $ANDROID_PORT) || continue
               ANDROID_BORE_PID=${NEW_BORE%%:*}
               ANDROID_TUNNEL=${NEW_BORE#*:}
               redis_set "an:TUNNEL_URL" "$ANDROID_TUNNEL"
-              echo "📡 Android bore reconnected → $ANDROID_TUNNEL"
+              echo "📡 Android tunnel reconnected → $ANDROID_TUNNEL"
             fi
 
             # --- Bore PID checks: if bore died → reconnect + update Redis ---
             if ! kill -0 $MCP_BORE_PID 2>/dev/null; then
-              echo "🔴 $(date) — Bore for :$MCP_PORT died! Reconnecting..."
-              NEW_BORE=$(start_bore $MCP_PORT) || continue
+              echo "🔴 $(date) — Tunnel for :$MCP_PORT died! Reconnecting..."
+              NEW_BORE=$(start_tunnel pw $MCP_PORT) || continue
               MCP_BORE_PID=${NEW_BORE%%:*}
               MCP_TUNNEL=${NEW_BORE#*:}
               redis_set "pw:TUNNEL_URL" "$MCP_TUNNEL"
-              echo "📡 MCP bore reconnected → $MCP_TUNNEL"
+              echo "📡 MCP tunnel reconnected → $MCP_TUNNEL"
             fi
 
             if ! kill -0 $TERMINAL_BORE_PID 2>/dev/null; then
-              echo "🔴 $(date) — Bore for :$TERMINAL_PORT died! Reconnecting..."
-              NEW_BORE=$(start_bore $TERMINAL_PORT) || continue
+              echo "🔴 $(date) — Tunnel for :$TERMINAL_PORT died! Reconnecting..."
+              NEW_BORE=$(start_tunnel tm $TERMINAL_PORT) || continue
               TERMINAL_BORE_PID=${NEW_BORE%%:*}
               TERMINAL_TUNNEL=${NEW_BORE#*:}
               redis_set "tm:TUNNEL_URL" "$TERMINAL_TUNNEL"
-              echo "📡 Terminal bore reconnected → $TERMINAL_TUNNEL"
+              echo "📡 Terminal tunnel reconnected → $TERMINAL_TUNNEL"
             fi
 
             if ! kill -0 $WEBDAV_BORE_PID 2>/dev/null; then
-              echo "🔴 $(date) — Bore for :$WEBDAV_PORT died! Reconnecting..."
-              NEW_BORE=$(start_bore $WEBDAV_PORT) || continue
+              echo "🔴 $(date) — Tunnel for :$WEBDAV_PORT died! Reconnecting..."
+              NEW_BORE=$(start_tunnel wd $WEBDAV_PORT) || continue
               WEBDAV_BORE_PID=${NEW_BORE%%:*}
               WEBDAV_TUNNEL=${NEW_BORE#*:}
               redis_set "wd:TUNNEL_URL" "$WEBDAV_TUNNEL"
-              echo "📡 WebDAV bore reconnected → $WEBDAV_TUNNEL"
+              echo "📡 WebDAV tunnel reconnected → $WEBDAV_TUNNEL"
             fi
 
             if ! kill -0 $ANDROID_BORE_PID 2>/dev/null; then
-              echo "🔴 $(date) — Bore for :$ANDROID_PORT died! Reconnecting..."
-              NEW_BORE=$(start_bore $ANDROID_PORT) || continue
+              echo "🔴 $(date) — Tunnel for :$ANDROID_PORT died! Reconnecting..."
+              NEW_BORE=$(start_tunnel an $ANDROID_PORT) || continue
               ANDROID_BORE_PID=${NEW_BORE%%:*}
               ANDROID_TUNNEL=${NEW_BORE#*:}
               redis_set "an:TUNNEL_URL" "$ANDROID_TUNNEL"
-              echo "📡 Android bore reconnected → $ANDROID_TUNNEL"
+              echo "📡 Android tunnel reconnected → $ANDROID_TUNNEL"
             fi
           done
 
